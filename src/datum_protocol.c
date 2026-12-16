@@ -184,6 +184,8 @@ static atomic_bool datum_pool_abw_enabled = true;
 static atomic_bool datum_pool_scaled_reuse_ok = false;
 /* Set when this pool's handshake ack includes DATUM_DRS_ABW_SCALED_REUSE_FLAG. */
 static atomic_bool datum_pool_abw_scaled_reuse_ok = false;
+/* Set when this pool's handshake ack includes DATUM_DRS_FALLBACK_FLAG. */
+static atomic_bool datum_pool_fallback_ok = false;
 
 extern DATUM_QUEUE pow_queue;
 
@@ -1444,6 +1446,10 @@ static uint64_t datum_last_req_value = 0;
 static unsigned char datum_last_req_prevhash[32];
 static uint64_t datum_last_req_session = 0;
 static bool datum_last_req_unanswered = false;
+static unsigned char datum_fallback_raw[32768];
+static int datum_fallback_raw_len = 0;
+static unsigned char datum_fallback_raw_prevhash[32];
+static bool datum_fallback_raw_valid = false;
 
 #define DATUM_COINBASER_FAST_WAIT_MS 500
 
@@ -1487,10 +1493,24 @@ static unsigned char datum_prev_checked_tip[32];
 static bool datum_prev_checked = false;
 static int datum_prev_paid = DATUM_PREV_UNREAD; // split outputs the checked block paid
 static uint64_t datum_prev_gen = 0; // the saved split the verdict is about
+static unsigned char datum_prev_parent[32];
+static bool datum_prev_parent_valid = false;
 static unsigned char datum_prev_answered_tip[32];
 static bool datum_prev_answered = false;
 static unsigned char datum_prev_solo_tip[32];
 static bool datum_prev_solo = false;
+
+int datum_protocol_fallback_try_saved(T_DATUM_STRATUM_JOB *s) {
+	if (!datum_fallback_raw_valid) return 0;
+	if (!datum_protocol_tip_is_child_of(s->prevhash_bin, datum_fallback_raw_prevhash)) return 0;
+	return datum_coinbaser_fallback_parse(s, datum_fallback_raw, datum_fallback_raw_len, s->prevhash_bin);
+}
+
+bool datum_protocol_tip_is_child_of(const unsigned char *tip, const unsigned char *parent_hash) {
+	if (!datum_prev_parent_valid || !tip || !parent_hash) return false;
+	return memcmp(datum_prev_checked_tip, tip, 32) == 0 &&
+	       memcmp(datum_prev_parent, parent_hash, 32) == 0;
+}
 
 static bool datum_prev_checked_locked(const unsigned char *tip) {
 	return datum_prev_checked && memcmp(datum_prev_checked_tip, tip, 32) == 0;
@@ -1587,7 +1607,14 @@ bool datum_protocol_abw_scaled_reuse_ok(void) {
 	return atomic_load(&datum_pool_abw_scaled_reuse_ok);
 }
 
+bool datum_protocol_fallback_ok(void) {
+	return atomic_load(&datum_pool_fallback_ok);
+}
+
 bool datum_protocol_coinbaser_reuse_active(void) {
+	/* 0x10 wins: stretch rescales fixed amounts and would pay a
+	 * one-time output again on the next block. */
+	if (datum_protocol_fallback_ok()) return false;
 	return datum_config.datum_coinbaser_reuse && datum_protocol_scaled_reuse_ok();
 }
 
@@ -1915,6 +1942,12 @@ bool datum_protocol_coinbaser_check_prev_block(const unsigned char *tip) {
 	// a split older than the block's parent may have been paid by a block in between
 	const bool not_child = matched >= 0 && !pool_block && memcmp(parent, split_tip, 32) != 0;
 
+	/* Store the parent for the fallback next-block check. */
+	if (matched >= 0) {
+		memcpy(datum_prev_parent, parent, 32);
+		datum_prev_parent_valid = true;
+	}
+
 	/* datum_prev_pool_block_locked is still datum_prev_paid >= 2.
 	 * Record 2 when the new verdict says pool block and the match
 	 * count is under 2; record at most 1 otherwise. Otherwise a
@@ -2070,7 +2103,9 @@ int datum_protocol_coinbaser_take_late(unsigned char *prevhash_out) {
 		memset(&scratch, 0, sizeof(scratch));
 		scratch.coinbase_value = datum_last_req_value;
 		memcpy(scratch.prevhash_bin, datum_last_req_prevhash, 32);
-		n = datum_coinbaser_v2_parse(&scratch, datum_coinbaser_v2_response, datum_coinbaser_v2_response_len[datum_coinbaser_v2_response_buf_idx]);
+		n = datum_protocol_fallback_ok()
+			? datum_coinbaser_fallback_parse(&scratch, datum_coinbaser_v2_response, datum_coinbaser_v2_response_len[datum_coinbaser_v2_response_buf_idx], datum_last_req_prevhash)
+			: datum_coinbaser_v2_parse(&scratch, datum_coinbaser_v2_response, datum_coinbaser_v2_response_len[datum_coinbaser_v2_response_buf_idx]);
 		datum_coinbaser_v2_response = NULL;
 		datum_last_req_unanswered = false;
 		datum_protocol_coinbaser_note_answer(datum_last_req_prevhash);
@@ -2165,12 +2200,12 @@ int datum_protocol_coinbaser_fetch(void *sptr) {
 #ifdef DATUM_FASTWAIT_TRACE
 	fw_stamp(&fw_trace.after_wake);
 #endif
-	if (reuse_on) {
+	if (reuse_on || datum_protocol_fallback_ok()) {
 		/* Read the previous block while the pool answers. The loop below looks
 		 * for an answer before waiting, so none is lost while unlocked. */
 		pthread_mutex_unlock(&datum_protocol_coinbaser_fetch_mutex);
 		datum_prev_check_start(s->prevhash_bin);
-		if (!s->is_datum_job) {
+		if (!s->is_datum_job && !datum_protocol_fallback_ok()) {
 			// solo work goes out now; take_late applies the pool's answer
 			return 0;
 		}
@@ -2220,6 +2255,10 @@ int datum_protocol_coinbaser_fetch(void *sptr) {
 			}
 			pthread_mutex_unlock(&datum_protocol_coinbaser_fetch_mutex);
 			DLOG_DEBUG("Timeout waiting for coinbaser response from DATUM server");
+			if (datum_protocol_fallback_ok()) {
+				int saved = datum_protocol_fallback_try_saved(s);
+				if (saved >= 2) return saved;
+			}
 			return reuse_on ? datum_protocol_coinbaser_try_reuse(s) : 0;
 		}
 		if (rc != 0) {
@@ -2246,9 +2285,20 @@ int datum_protocol_coinbaser_fetch(void *sptr) {
 	if (session_generation == atomic_load(&datum_session_generation) &&
 	    (datum_coinbaser_v2_response) &&
 	    (datum_coinbaser_v2_response_value[datum_coinbaser_v2_response_buf_idx] == value)) {
-		i = datum_coinbaser_v2_parse(s, datum_coinbaser_v2_response, datum_coinbaser_v2_response_len[datum_coinbaser_v2_response_buf_idx]);
+		i = datum_protocol_fallback_ok()
+			? datum_coinbaser_fallback_parse(s, datum_coinbaser_v2_response, datum_coinbaser_v2_response_len[datum_coinbaser_v2_response_buf_idx], s->prevhash_bin)
+			: datum_coinbaser_v2_parse(s, datum_coinbaser_v2_response, datum_coinbaser_v2_response_len[datum_coinbaser_v2_response_buf_idx]);
 		if (i >= 2) {
 			datum_protocol_coinbaser_save_good(s, i, session_generation);
+			if (datum_protocol_fallback_ok()) {
+				int rlen = datum_coinbaser_v2_response_len[datum_coinbaser_v2_response_buf_idx];
+				if (rlen > 0 && rlen <= (int)sizeof(datum_fallback_raw)) {
+					memcpy(datum_fallback_raw, datum_coinbaser_v2_response, (size_t)rlen);
+					datum_fallback_raw_len = rlen;
+					memcpy(datum_fallback_raw_prevhash, s->prevhash_bin, 32);
+					datum_fallback_raw_valid = true;
+				}
+			}
 		}
 		datum_protocol_coinbaser_note_answer(s->prevhash_bin);
 	}
@@ -2258,6 +2308,10 @@ int datum_protocol_coinbaser_fetch(void *sptr) {
 		datum_prev_check_wait(&ts_fast);
 		int reused = datum_protocol_coinbaser_try_reuse(s);
 		if (reused >= 2) i = reused;
+	}
+	if (i < 2 && datum_protocol_fallback_ok()) {
+		int saved = datum_protocol_fallback_try_saved(s);
+		if (saved >= 2) i = saved;
 	}
 	return i;
 }
@@ -3225,6 +3279,7 @@ int datum_protocol_send_hello(int sockfd) {
 	if (datum_config.datum_coinbaser_reuse && datum_config.datum_coinbaser_reuse_abw) {
 		drs_flags |= DATUM_DRS_ABW_SCALED_REUSE_FLAG;
 	}
+	drs_flags |= DATUM_DRS_FALLBACK_FLAG;
 	hello_msg[i++] = drs_flags;
 	if (datum_requested_resume) {
 		memcpy(&hello_msg[i], datum_resume_token, DATUM_RESUME_TOKEN_SIZE);
@@ -3381,6 +3436,7 @@ int datum_protocol_handshake_response(T_DATUM_PROTOCOL_HEADER *h, unsigned char 
 	bool framing_v2 = false;
 	bool scaled_reuse = false;
 	bool abw_scaled_reuse = false;
+	bool fallback = false;
 	if (motd_end) {
 		const unsigned char *selection = &motd_end[1];
 		const size_t selection_len = (size_t)(&data[h->cmd_len] - selection);
@@ -3392,6 +3448,8 @@ int datum_protocol_handshake_response(T_DATUM_PROTOCOL_HEADER *h, unsigned char 
 		if (selection_len >= 1 && datum_config.datum_coinbaser_reuse_abw &&
 		    scaled_reuse &&
 		    (selection[0] & DATUM_DRS_ABW_SCALED_REUSE_FLAG)) abw_scaled_reuse = true;
+		/* 0x10 wins over 0x04. */
+		if (selection_len >= 1 && (selection[0] & DATUM_DRS_FALLBACK_FLAG)) fallback = true;
 	}
 	if (motd_end) motd_len = (size_t)(motd_end - &data[i]);
 	if (motd_len >= sizeof(motd)) motd_len = sizeof(motd) - 1;
@@ -3405,6 +3463,7 @@ int datum_protocol_handshake_response(T_DATUM_PROTOCOL_HEADER *h, unsigned char 
 	datum_framing_v2 = framing_v2;
 	atomic_store(&datum_pool_scaled_reuse_ok, scaled_reuse);
 	atomic_store(&datum_pool_abw_scaled_reuse_ok, abw_scaled_reuse);
+	atomic_store(&datum_pool_fallback_ok, fallback);
 	if (datum_config.datum_coinbaser_reuse) {
 		DLOG_INFO("DATUM Pool scaled reuse:    %s", scaled_reuse ? "ok" : "no");
 	}
@@ -3880,6 +3939,9 @@ void *datum_protocol_client(void *args) {
 	datum_framing_v2 = false;
 	atomic_store(&datum_pool_scaled_reuse_ok, false);
 	atomic_store(&datum_pool_abw_scaled_reuse_ok, false);
+	atomic_store(&datum_pool_fallback_ok, false);
+	datum_fallback_raw_valid = false;
+	datum_fallback_raw_len = 0;
 	pthread_mutex_unlock(&datum_protocol_send_buffer_lock);
 	pthread_mutex_unlock(&datum_protocol_sender_stage1_lock);
 	datum_prev_check_wake_fetch();
