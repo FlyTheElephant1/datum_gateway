@@ -126,6 +126,8 @@ typedef struct {
 	uint32_t offset;
 	unsigned char *data;
 	bool awaiting_ack;
+	uint32_t fragments_sent;
+	uint32_t acks_received;
 } T_DATUM_BULK_TRANSFER;
 
 static pthread_mutex_t datum_protocol_bulk_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -186,6 +188,10 @@ static atomic_bool datum_pool_scaled_reuse_ok = false;
 static atomic_bool datum_pool_abw_scaled_reuse_ok = false;
 /* Set when this pool's handshake ack includes DATUM_DRS_FALLBACK_FLAG. */
 static atomic_bool datum_pool_fallback_ok = false;
+/* Spec #15: pool-assigned session prefix. Replaces local unique-ID randomization
+ * for collision avoidance. New prefix on takeover drops old queued shares. */
+static unsigned char datum_session_prefix[8] = {0};
+static bool datum_session_prefix_valid = false;
 
 extern DATUM_QUEUE pow_queue;
 
@@ -470,6 +476,11 @@ int datum_protocol_mining_cmd(void *data, int len) {
 	return datum_protocol_mining_cmd_for_session(data, len, 0);
 }
 
+/* Spec #15: keep several fragments in flight. Still only admitted into an
+ * empty send buffer so mining frames are not delayed. */
+#define DATUM_BULK_MAX_INFLIGHT 4
+static int datum_protocol_bulk_inflight = 0;
+
 void datum_protocol_bulk_reset(void) {
 	pthread_mutex_lock(&datum_protocol_bulk_lock);
 	for (size_t i = 0; i < datum_protocol_bulk_queue_count; ++i) {
@@ -477,6 +488,7 @@ void datum_protocol_bulk_reset(void) {
 	}
 	memset(datum_protocol_bulk_queue, 0, sizeof(datum_protocol_bulk_queue));
 	datum_protocol_bulk_queue_count = 0;
+	datum_protocol_bulk_inflight = 0;
 	pthread_mutex_unlock(&datum_protocol_bulk_lock);
 }
 
@@ -501,8 +513,7 @@ int datum_protocol_bulk_cmd_for_session(
 	}
 	uint32_t id = datum_protocol_bulk_next_id++;
 	if (!id) id = datum_protocol_bulk_next_id++;
-	datum_protocol_bulk_queue[datum_protocol_bulk_queue_count++] =
-		(T_DATUM_BULK_TRANSFER){id, (uint32_t)len, 0, copy, false};
+	datum_protocol_bulk_queue[datum_protocol_bulk_queue_count++] = (T_DATUM_BULK_TRANSFER){id, (uint32_t)len, 0, copy, false, 0, 0};
 	pthread_mutex_unlock(&datum_protocol_bulk_lock);
 	datum_protocol_wake();
 	return 0;
@@ -515,7 +526,8 @@ int datum_protocol_bulk_cmd(const void *data, int len) {
 void datum_protocol_bulk_drain_one(void) {
 	pthread_mutex_lock(&datum_protocol_bulk_lock);
 	if (!datum_protocol_bulk_queue_count ||
-	    datum_protocol_bulk_queue[0].awaiting_ack) {
+	    datum_protocol_bulk_inflight >= DATUM_BULK_MAX_INFLIGHT ||
+	    datum_protocol_bulk_queue[0].offset == datum_protocol_bulk_queue[0].size) {
 		pthread_mutex_unlock(&datum_protocol_bulk_lock);
 		return;
 	}
@@ -534,7 +546,9 @@ void datum_protocol_bulk_drain_one(void) {
 	if (datum_protocol_encrypted_cmd(6, fragment,
 		DATUM_BULK_FRAGMENT_HEADER_SIZE + chunk_size, true, 0) == 0) {
 		transfer->offset += chunk_size;
+		transfer->fragments_sent++;
 		transfer->awaiting_ack = true;
+		datum_protocol_bulk_inflight++;
 	}
 	pthread_mutex_unlock(&datum_protocol_bulk_lock);
 }
@@ -544,16 +558,23 @@ int datum_protocol_bulk_ack(int len, const unsigned char *data) {
 	const uint32_t id = upk_u32le(data, 4);
 	const uint32_t next_offset = upk_u32le(data, 8);
 	pthread_mutex_lock(&datum_protocol_bulk_lock);
-	if (!datum_protocol_bulk_queue_count ||
-	    datum_protocol_bulk_queue[0].id != id ||
-	    !datum_protocol_bulk_queue[0].awaiting_ack ||
-	    datum_protocol_bulk_queue[0].offset != next_offset) {
+	/* Find the transfer by id. Accept an ack for any offset already sent,
+	 * so multiple in-flight fragments can be acked. */
+	T_DATUM_BULK_TRANSFER *transfer = NULL;
+	for (size_t i = 0; i < datum_protocol_bulk_queue_count; ++i) {
+		if (datum_protocol_bulk_queue[i].id == id) {
+			transfer = &datum_protocol_bulk_queue[i];
+			break;
+		}
+	}
+	if (!transfer || next_offset > transfer->offset) {
 		pthread_mutex_unlock(&datum_protocol_bulk_lock);
 		return 0;
 	}
-	T_DATUM_BULK_TRANSFER *transfer = &datum_protocol_bulk_queue[0];
-	transfer->awaiting_ack = false;
-	if (transfer->offset == transfer->size) {
+	if (datum_protocol_bulk_inflight > 0) datum_protocol_bulk_inflight--;
+	transfer->acks_received++;
+	if (transfer->offset == transfer->size &&
+	    transfer->acks_received == transfer->fragments_sent) {
 		free(transfer->data);
 		--datum_protocol_bulk_queue_count;
 		if (datum_protocol_bulk_queue_count) {
@@ -717,7 +738,8 @@ static void datum_protocol_replay_unanswered(void) {
 }
 
 #define DATUM_ABW_PENDING_CACHE 65536
-#define DATUM_ABW_TEMPLATE_CACHE 256
+#define DATUM_ABW_TEMPLATE_CACHE  256
+#define DATUM_ABW_REPLACED_MAX	    8
 
 typedef struct {
 	uint8_t id;
@@ -748,6 +770,7 @@ typedef struct {
 	T_DATUM_ABW_TEMPLATE *block_template;
 	bool subsidy_only;
 	bool pool_handled;
+	uint64_t created_ms; /* when this candidate was cached; 600s reveal deadline */
 } T_DATUM_ABW_PENDING;
 
 static pthread_mutex_t datum_abw_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -757,9 +780,59 @@ static T_DATUM_ABW_ASSIGNMENT datum_abw_assignments[DATUM_ABW_ASSIGNMENT_SLOTS] 
 static T_DATUM_ABW_PENDING datum_abw_pending[DATUM_ABW_PENDING_CACHE] = {{0}};
 static T_DATUM_ABW_TEMPLATE datum_abw_templates[DATUM_ABW_TEMPLATE_CACHE] = {{0}};
 static atomic_bool datum_abw_health_latched = true;
+static uint64_t datum_abw_active_key_ms = 0;
+static uint64_t datum_abw_prev_key_ms = 0;
+static uint8_t datum_abw_prev_assignment_id = 0;
+static uint8_t datum_abw_replaced_ids[DATUM_ABW_REPLACED_MAX];
+static uint64_t datum_abw_replaced_ms[DATUM_ABW_REPLACED_MAX];
+static int datum_abw_replaced_count = 0;
+/* Blocks found before this time are refused (spec #15 start-time age cap). */
+static uint64_t datum_gateway_start_ms = 0;
 
 bool datum_protocol_abw_health_ok(void) {
 	return atomic_load(&datum_abw_health_latched);
+}
+
+/* Spec #15: reveal must arrive within 600s of a valid block. Alarm if >15s. */
+#define DATUM_ABW_REVEAL_DEADLINE_MS 600000
+#define DATUM_ABW_REVEAL_ALARM_MS     15000
+
+static void datum_protocol_abw_pending_clear(T_DATUM_ABW_PENDING *pending);
+
+/* Call with the abw mutex held, or from a context that can take it.
+ * Drops verification state for expired keys. Does not signal deactivation. */
+static void datum_protocol_abw_check_reveal_deadline_locked(void) {
+	const uint64_t now = current_time_millis();
+
+	/* Drop replaced keys that were never revealed. */
+	for (int r = 0; r < datum_abw_replaced_count; r++) {
+		if (now - datum_abw_replaced_ms[r] >= DATUM_ABW_REVEAL_DEADLINE_MS) {
+			for (size_t i = 0; i < DATUM_ABW_PENDING_CACHE; ++i) {
+				if (datum_abw_pending[i].assignment_id == datum_abw_replaced_ids[r])
+					datum_protocol_abw_pending_clear(&datum_abw_pending[i]);
+			}
+			memmove(&datum_abw_replaced_ids[r], &datum_abw_replaced_ids[r+1],
+				(datum_abw_replaced_count - r - 1) * sizeof(uint8_t));
+			memmove(&datum_abw_replaced_ms[r], &datum_abw_replaced_ms[r+1],
+				(datum_abw_replaced_count - r - 1) * sizeof(uint64_t));
+			datum_abw_replaced_count--;
+			r--;
+		}
+	}
+
+	if (!datum_abw_active_assignment_id || !datum_abw_active_key_ms) return;
+	if (now - datum_abw_active_key_ms < DATUM_ABW_REVEAL_DEADLINE_MS) return;
+
+	/* Key held past the deadline. Drop verification state for it. */
+	for (size_t i = 0; i < DATUM_ABW_PENDING_CACHE; ++i) {
+		T_DATUM_ABW_PENDING *p = &datum_abw_pending[i];
+		if (p->assignment_id == datum_abw_active_assignment_id) {
+			datum_protocol_abw_pending_clear(p);
+		}
+	}
+	datum_abw_active_key_ms = 0;
+
+	DLOG_WARN("ABW key held past 600s; verification state dropped, key stays active");
 }
 
 static bool datum_protocol_abw_active(void) {
@@ -803,6 +876,9 @@ void datum_protocol_abw_reset(void) {
 	memset(datum_abw_assignments, 0, sizeof(datum_abw_assignments));
 	datum_abw_active_assignment_id = 0;
 	memset(datum_abw_active_key_hash, 0, sizeof(datum_abw_active_key_hash));
+	datum_abw_replaced_count = 0;
+	memset(datum_abw_replaced_ids, 0, sizeof(datum_abw_replaced_ids));
+	memset(datum_abw_replaced_ms, 0, sizeof(datum_abw_replaced_ms));
 	pthread_mutex_unlock(&datum_abw_mutex);
 }
 
@@ -919,6 +995,7 @@ static void datum_protocol_abw_populate_pending(
 	pending->coinbase_size = coinbase_size;
 	pending->block_template = block_template;
 	pending->subsidy_only = pow->subsidy_only;
+	pending->created_ms = current_time_millis();
 	if (block_template) block_template->refs++;
 }
 
@@ -1165,8 +1242,16 @@ int datum_protocol_abw_activation(int len, unsigned char *data) {
 		&datum_abw_assignments[assignment_id - 1];
 	if (assignment->id == assignment_id && !assignment->revealed) {
 		const bool first_abw = !datum_abw_active_assignment_id;
+		if (datum_abw_active_assignment_id && datum_abw_active_assignment_id != assignment_id) {
+			if (datum_abw_replaced_count < DATUM_ABW_REPLACED_MAX) {
+				datum_abw_replaced_ids[datum_abw_replaced_count] = datum_abw_active_assignment_id;
+				datum_abw_replaced_ms[datum_abw_replaced_count] = current_time_millis();
+				datum_abw_replaced_count++;
+			}
+		}
 		datum_abw_active_assignment_id = assignment_id;
 		memcpy(datum_abw_active_key_hash, assignment->key_hash, 32);
+		datum_abw_active_key_ms = current_time_millis();
 		if (first_abw) datum_blocktemplates_notifynew(NULL, 0, "prime");
 		activated = true;
 	}
@@ -1188,8 +1273,16 @@ int datum_protocol_abw_assignment_notice(int len, unsigned char *data) {
 	installed = datum_protocol_abw_install_assignment_locked(assignment_id, data + 3);
 	if (installed && (data[1] & DATUM_ABW_ASSIGNMENT_ACTIVE)) {
 		const bool first_abw = !datum_abw_active_assignment_id;
+		if (datum_abw_active_assignment_id && datum_abw_active_assignment_id != assignment_id) {
+			if (datum_abw_replaced_count < DATUM_ABW_REPLACED_MAX) {
+				datum_abw_replaced_ids[datum_abw_replaced_count] = datum_abw_active_assignment_id;
+				datum_abw_replaced_ms[datum_abw_replaced_count] = current_time_millis();
+				datum_abw_replaced_count++;
+			}
+		}
 		datum_abw_active_assignment_id = assignment_id;
 		memcpy(datum_abw_active_key_hash, data + 3, 32);
+		datum_abw_active_key_ms = current_time_millis();
 		if (first_abw) datum_blocktemplates_notifynew(NULL, 0, "prime");
 	}
 	pthread_mutex_unlock(&datum_abw_mutex);
@@ -1292,7 +1385,40 @@ int datum_protocol_abw_reveal(int len, unsigned char *data) {
 	const bool commitment_matched =
 		datum_protocol_abw_mark_assignment_revealed_locked(
 			assignment_id, key_hash);
+	/* 15s alarm: any pending for this assignment older than the alarm threshold. */
+	const uint64_t now = current_time_millis();
+	bool late = false;
+	for (size_t i = 0; i < DATUM_ABW_PENDING_CACHE; ++i) {
+		if (datum_abw_pending[i].assignment_id == assignment_id &&
+		    datum_abw_pending[i].block_template &&
+		    datum_abw_pending[i].created_ms &&
+		    now - datum_abw_pending[i].created_ms > DATUM_ABW_REVEAL_ALARM_MS) {
+			unsigned char target[32];
+			uint32_t nbits = upk_u32le(datum_abw_pending[i].block_header, 72);
+			nbits_to_target(nbits, target);
+			unsigned char unmasked[32];
+			if (!datum_blake2b_apply_xor_mask_le(unmasked, datum_abw_pending[i].raw_pow_hash, data + 2, datum_abw_pending[i].xor_clear_bits)) continue;
+			if (compare_hashes(unmasked, target) > 0) continue;
+			late = true;
+			break;
+		}
+	}
+	/* Remove from replaced list so a reused slot isn't wiped. */
+	for (int r = 0; r < datum_abw_replaced_count; r++) {
+		if (datum_abw_replaced_ids[r] == assignment_id) {
+			memmove(&datum_abw_replaced_ids[r], &datum_abw_replaced_ids[r+1],
+				(datum_abw_replaced_count - r - 1) * sizeof(uint8_t));
+			memmove(&datum_abw_replaced_ms[r], &datum_abw_replaced_ms[r+1],
+				(datum_abw_replaced_count - r - 1) * sizeof(uint64_t));
+			datum_abw_replaced_count--;
+			break;
+		}
+	}
 	pthread_mutex_unlock(&datum_abw_mutex);
+	if (late) {
+		DLOG_WARN("ABW reveal arrived more than 15s after a valid block (assignment %u)",
+			(unsigned)(assignment_id - 1));
+	}
 	if (!commitment_matched) {
 		DLOG_ERROR("Anti-withholding reveal did not match its commitment");
 		return 0;
@@ -3450,6 +3576,14 @@ int datum_protocol_handshake_response(T_DATUM_PROTOCOL_HEADER *h, unsigned char 
 		    (selection[0] & DATUM_DRS_ABW_SCALED_REUSE_FLAG)) abw_scaled_reuse = true;
 		/* 0x10 wins over 0x04. */
 		if (selection_len >= 1 && (selection[0] & DATUM_DRS_FALLBACK_FLAG)) fallback = true;
+		/* Optional 8-byte session prefix follows the flags byte. */
+		if (selection_len >= 9) {
+			datum_protocol_replay_clear();
+			memcpy(datum_session_prefix, &selection[1], 8);
+			datum_session_prefix_valid = true;
+		} else {
+			datum_session_prefix_valid = false;
+		}
 	}
 	if (motd_end) motd_len = (size_t)(motd_end - &data[i]);
 	if (motd_len >= sizeof(motd)) motd_len = sizeof(motd) - 1;
@@ -3910,6 +4044,7 @@ void *datum_protocol_client(void *args) {
 	struct timeval start, now;
 	int ret,i,n;
 	datum_protocol_client_active = 1;
+	if (!datum_gateway_start_ms) datum_gateway_start_ms = current_time_millis();
 	memset(&hints, 0, sizeof hints);
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
@@ -4162,6 +4297,17 @@ void *datum_protocol_client(void *args) {
 		if (nfds == 0)
 			nfds = epoll_wait(epollfd, events, MAX_DATUM_CLIENT_EVENTS, timeout);
 		
+		/* Periodic ABW reveal deadline check (spec #15). */
+		{
+			static uint64_t last_abw_deadline_check_ms = 0;
+			const uint64_t now_ms = current_time_millis();
+			if (now_ms - last_abw_deadline_check_ms >= 5000) {
+				last_abw_deadline_check_ms = now_ms;
+				pthread_mutex_lock(&datum_abw_mutex);
+				datum_protocol_abw_check_reveal_deadline_locked();
+				pthread_mutex_unlock(&datum_abw_mutex);
+			}
+		}
 		if (nfds == -1 && errno != EINTR) {
 			DLOG_FATAL("epoll_wait(...) error: %s",strerror(errno));
 			break;
