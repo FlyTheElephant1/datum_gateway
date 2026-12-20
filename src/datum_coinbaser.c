@@ -1094,10 +1094,27 @@ int datum_coinbaser_fallback_parse_dual(T_DATUM_STRATUM_JOB *s, unsigned char *c
 	if (!coinbaser || cblen < 4) return 0;
 	int header = 1 + 32 + 4 + 1;
 	if (cblen <= header + 2) return datum_coinbaser_fallback_parse(s, coinbaser, cblen, current_prevhash);
+	/* Only recognize 0xFE 0xFE where an output's ctrl word would start,
+	 * not by scanning inside scripts. Walk outputs the same way the parser does. */
 	int seps[2] = {-1, -1};
 	int found = 0;
-	for (int i = header; i + 1 < cblen && found < 2; i++) {
-		if (coinbaser[i] == 0xFE && coinbaser[i+1] == 0xFE) { seps[found++] = i; i++; }
+	int pos = header;
+	while (pos + 1 < cblen && found < 2) {
+		if (coinbaser[pos] == 0xFE && coinbaser[pos+1] == 0xFE) {
+			seps[found++] = pos;
+			pos += 2;
+			continue;
+		}
+		if (pos + 2 > cblen) break;
+		uint16_t ctrl = upk_u16le(coinbaser, pos);
+		int fixed_sz = ctrl & 0x07;
+		int parts_sz = (ctrl >> 3) & 0x07;
+		int min_code = (ctrl >> 6) & 0x07;
+		int slen = (ctrl >> 10) & 0x3F;
+		int min_bytes = (min_code == 0 || min_code == 7) ? 0 : min_code;
+		int need = 2 + fixed_sz + parts_sz + min_bytes + slen;
+		if (fixed_sz > 5 || parts_sz > 4 || slen < 1 || slen > 63 || pos + need > cblen) break;
+		pos += need;
 	}
 	if (found < 1) return datum_coinbaser_fallback_parse(s, coinbaser, cblen, current_prevhash);
 	int list0_len = seps[0] - header;
@@ -1107,6 +1124,8 @@ int datum_coinbaser_fallback_parse_dual(T_DATUM_STRATUM_JOB *s, unsigned char *c
 	if (found >= 2 && seps[1] + 2 < cblen) {
 		datum_dual_fallback_cutoff = coinbaser[seps[1] + 2];
 		if (datum_dual_fallback_cutoff > 100) datum_dual_fallback_cutoff = 100;
+	} else {
+		datum_dual_fallback_cutoff = 50;
 	}
 	const unsigned char *chosen = prev_was_pool ? &coinbaser[header] : &coinbaser[list1_off];
 	int chosen_len = prev_was_pool ? list0_len : list1_len;
@@ -1192,7 +1211,7 @@ void *datum_coinbaser_thread(void *ptr) {
 		
 		if (datum_protocol_is_active()) {
 			unsigned char late_tip[32];
-			if (datum_protocol_coinbaser_reuse_active() &&
+			if ((datum_protocol_coinbaser_reuse_active() || datum_protocol_dual_fallback_ok()) &&
 			    datum_protocol_coinbaser_take_late(late_tip) >= 2 && s && memcmp(s->prevhash_bin, late_tip, 32) == 0) {
 				if (datum_protocol_coinbaser_exact_ready(s)) {
 					if (datum_blocktemplates_coinbaser_late_answer(s->prevhash_bin)) DLOG_INFO("Coinbaser: RELEASE hold on late answer");

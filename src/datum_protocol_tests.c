@@ -2863,6 +2863,69 @@ static void datum_coinbaser_prev_block_tests(void) {
 	datum_config = saved_config;
 }
 
+static void datum_dual_fetch_list_selection_test(void) {
+	extern atomic_int datum_protocol_client_active;
+	extern atomic_uint_fast64_t datum_session_generation;
+	datum_protocol_client_active = 3;
+	atomic_store(&datum_session_generation, 1);
+
+	T_DATUM_STRATUM_JOB job;
+	unsigned char tip[32];
+	unsigned char reply[256];
+	int i = 0;
+	uint16_t ctrl;
+
+	memset(&job, 0, sizeof(job));
+	job.coinbase_value = 100000000;
+	memset(tip, 0x44, 32);
+	memcpy(job.prevhash_bin, tip, 32);
+
+	/* Build a dual reply: list0 fixed=2000, list1 fixed=3000, cutoff=50. */
+	reply[i++] = 6;
+	memcpy(&reply[i], tip, 32); i += 32;
+	reply[i++] = 546 & 0xff; reply[i++] = (546 >> 8) & 0xff;
+	reply[i++] = 0; reply[i++] = 0;
+	reply[i++] = 0;
+	ctrl = 2 | (1 << 10);
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 2000 & 0xff; reply[i++] = (2000 >> 8) & 0xff;
+	reply[i++] = 0x51;
+	ctrl = (1 << 9) | (1 << 10);
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 0x51;
+	reply[i++] = 0xFE; reply[i++] = 0xFE;
+	ctrl = 2 | (1 << 10);
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 3000 & 0xff; reply[i++] = (3000 >> 8) & 0xff;
+	reply[i++] = 0x51;
+	ctrl = (1 << 9) | (1 << 10);
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 0x51;
+	reply[i++] = 0xFE; reply[i++] = 0xFE;
+	reply[i++] = 50;
+
+	/* paid >= 2 selects list0 (2000). */
+	datum_protocol_test_set_prev_result(tip, 2);
+	datum_protocol_test_dual_fallback(true);
+	/* Post the reply so fetch finds it. */
+	pk_u64le(datum_prev_test_resp, 0, job.coinbase_value);
+	pk_u32le(datum_prev_test_resp, 8, (uint32_t)i);
+	memcpy(datum_prev_test_resp + 12, reply, i);
+	datum_prev_test_resp_len = i + 12;
+	uint64_t elapsed;
+	int n = datum_prev_test_fetch(&job, true, &elapsed);
+	datum_test(n == 2);
+	datum_test(job.available_coinbase_outputs[0].value_sats == 2000);
+
+	/* paid < 2 selects list1 (3000). */
+	datum_protocol_test_set_prev_result(tip, 0);
+	n = datum_prev_test_fetch(&job, true, &elapsed);
+	datum_test(n == 2);
+	datum_test(job.available_coinbase_outputs[0].value_sats == 3000);
+
+	datum_protocol_test_dual_fallback(false);
+}
+
 void datum_protocol_tests(void) {
 	if (datum_test(sodium_init() >= 0)) {
 		datum_coinbaser_session_generation_test(true);
@@ -2888,4 +2951,5 @@ void datum_protocol_tests(void) {
 	datum_pow_recycled_protocol_job_test();
 	datum_protocol_stxlist_byid_tests();
 	datum_protocol_job_validation_bounds_test();
+	datum_dual_fetch_list_selection_test();
 }

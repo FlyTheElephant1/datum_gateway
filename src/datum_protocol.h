@@ -211,6 +211,9 @@ bool datum_protocol_abw_health_ok(void);
 void datum_protocol_init_wake(void);
 bool datum_protocol_tip_is_child_of(const unsigned char *tip, const unsigned char *parent_hash);
 int datum_protocol_fallback_try_saved(T_DATUM_STRATUM_JOB *s);
+void datum_protocol_test_set_prev_parent(const unsigned char *tip, const unsigned char *parent);
+void datum_protocol_test_set_prev_result(const unsigned char *tip, int paid);
+void datum_protocol_test_dual_fallback(bool ok);
 
 #ifdef DATUM_FASTWAIT_TRACE
 typedef struct {

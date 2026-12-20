@@ -41,6 +41,7 @@
 #include "datum_coinbaser.h"
 #include "datum_utils.h"
 #include "datum_pow.h"
+#include "datum_protocol.h"
 
 static const char datum_test_witness_commitment[] = "6a24aa21a9ed0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -333,6 +334,170 @@ static void datum_blake2b_coinbase_sigops_tests(void) {
 	free(job);
 }
 
+/* Fallback reply tests: same-tip amounts, truncated rejection, dual list
+ * selection, and cutoff reset on omit. */
+static void datum_coinbaser_fallback_tests(void) {
+	T_DATUM_STRATUM_JOB job;
+	unsigned char tip[32] = {0};
+	unsigned char reply[256];
+	int n;
+
+	memset(&job, 0, sizeof(job));
+	job.coinbase_value = 100000000; /* 1 BTC */
+	memset(tip, 0x11, 32);
+
+	/* Same-tip: output 0 fixed=1000, output 1 is remainder. */
+	int i = 0;
+	reply[i++] = 1;
+	memcpy(&reply[i], tip, 32); i += 32;
+	reply[i++] = 546 & 0xff; reply[i++] = (546 >> 8) & 0xff;
+	reply[i++] = 0; reply[i++] = 0;
+	reply[i++] = 0;
+	/* output 0: fixed=1000, parts=0, slen=1, not remainder */
+	uint16_t ctrl = 2 | (1 << 10);
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 1000 & 0xff; reply[i++] = (1000 >> 8) & 0xff;
+	reply[i++] = 0x51;
+	/* output 1: remainder, slen=1 */
+	ctrl = (1 << 9) | (1 << 10);
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 0x51;
+	n = datum_coinbaser_fallback_parse(&job, reply, i, tip);
+	datum_test(n == 2);
+	datum_test(job.available_coinbase_outputs[0].value_sats == 1000);
+
+	/* Truncated: claim a script byte that isn't there. */
+	reply[i - 1] = 0; /* shorten */
+	n = datum_coinbaser_fallback_parse(&job, reply, i - 1, tip);
+	datum_test(n == 0);
+
+	/* Unrelated tip: different prevhash. */
+	unsigned char other[32];
+	memset(other, 0x22, 32);
+	n = datum_coinbaser_fallback_parse(&job, reply, i, other);
+	datum_test(n == 0);
+
+	/* Dual: list0 has fixed=2000, list1 has fixed=3000, cutoff=50. */
+	memset(&job, 0, sizeof(job));
+	job.coinbase_value = 100000000;
+	i = 0;
+	reply[i++] = 2;
+	memcpy(&reply[i], tip, 32); i += 32;
+	reply[i++] = 546 & 0xff; reply[i++] = (546 >> 8) & 0xff;
+	reply[i++] = 0; reply[i++] = 0;
+	reply[i++] = 0;
+	/* list0: output 0 fixed=2000, output 1 remainder */
+	ctrl = 2 | (1 << 10);
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 2000 & 0xff; reply[i++] = (2000 >> 8) & 0xff;
+	reply[i++] = 0x51;
+	ctrl = (1 << 9) | (1 << 10); /* remainder */
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 0x51;
+	reply[i++] = 0xFE; reply[i++] = 0xFE;
+	/* list1: output 0 fixed=3000, output 1 remainder */
+	ctrl = 2 | (1 << 10);
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 3000 & 0xff; reply[i++] = (3000 >> 8) & 0xff;
+	reply[i++] = 0x51;
+	ctrl = (1 << 9) | (1 << 10); /* remainder */
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 0x51;
+	reply[i++] = 0xFE; reply[i++] = 0xFE;
+	reply[i++] = 50;
+	/* prev_was_pool=true selects list0 */
+	n = datum_coinbaser_fallback_parse_dual(&job, reply, i, tip, true);
+	datum_test(n == 2);
+	datum_test(job.available_coinbase_outputs[0].value_sats == 2000);
+	/* prev_was_pool=false selects list1 */
+	n = datum_coinbaser_fallback_parse_dual(&job, reply, i, tip, false);
+	datum_test(n == 2);
+	datum_test(job.available_coinbase_outputs[0].value_sats == 3000);
+
+	/* Omit cutoff: resets to 50. */
+	i -= 1; /* drop the cutoff byte */
+	n = datum_coinbaser_fallback_parse_dual(&job, reply, i, tip, true);
+	datum_test(datum_coinbaser_dual_fallback_cutoff() == 50);
+
+	/* Pool-script remainder: no bit 9, pool script is output 0. */
+	memset(&job, 0, sizeof(job));
+	job.coinbase_value = 100000000;
+	datum_config.override_mining_pool_scriptpubkey_len = 1;
+	datum_config.override_mining_pool_scriptpubkey[0] = 0x51;
+	i = 0;
+	reply[i++] = 3;
+	memcpy(&reply[i], tip, 32); i += 32;
+	reply[i++] = 546 & 0xff; reply[i++] = (546 >> 8) & 0xff;
+	reply[i++] = 0; reply[i++] = 0;
+	reply[i++] = 0;
+	ctrl = 1 << 10;
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 0x51;
+	ctrl = 2 | (1 << 10);
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 5000 & 0xff; reply[i++] = (5000 >> 8) & 0xff;
+	reply[i++] = 0x52;
+	n = datum_coinbaser_fallback_parse(&job, reply, i, tip);
+	datum_test(n == 2);
+	datum_test(job.available_coinbase_outputs[0].value_sats == 100000000 - 5000);
+	datum_config.override_mining_pool_scriptpubkey_len = 0;
+
+	/* Same-tip with parts: fixed=1000, parts=0x80000000 (50%). */
+	memset(&job, 0, sizeof(job));
+	job.coinbase_value = 100000000;
+	i = 0;
+	reply[i++] = 4;
+	memcpy(&reply[i], tip, 32); i += 32;
+	reply[i++] = 546 & 0xff; reply[i++] = (546 >> 8) & 0xff;
+	reply[i++] = 0; reply[i++] = 0;
+	reply[i++] = 0;
+	ctrl = 2 | (4 << 3) | (1 << 10);
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 1000 & 0xff; reply[i++] = (1000 >> 8) & 0xff;
+	reply[i++] = 0x00; reply[i++] = 0x00; reply[i++] = 0x00; reply[i++] = 0x80;
+	reply[i++] = 0x51;
+	ctrl = (1 << 9) | (1 << 10);
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 0x51;
+	n = datum_coinbaser_fallback_parse(&job, reply, i, tip);
+	datum_test(n == 2);
+	datum_test(job.available_coinbase_outputs[0].value_sats == 1000 + 50000000);
+
+	/* Next-block with renorm: parent tip matches reply prevhash, flags=0x01. */
+	unsigned char parent[32];
+	memset(parent, 0x33, 32);
+	datum_protocol_test_set_prev_parent(tip, parent);
+	memset(&job, 0, sizeof(job));
+	job.coinbase_value = 100000000;
+	i = 0;
+	reply[i++] = 5;
+	memcpy(&reply[i], parent, 32); i += 32; /* reply prevhash = parent */
+	reply[i++] = 546 & 0xff; reply[i++] = (546 >> 8) & 0xff;
+	reply[i++] = 0; reply[i++] = 0;
+	reply[i++] = 0x01; /* renorm */
+	/* output 0: parts=0x80000000 (50%), slen=1 */
+	ctrl = (4 << 3) | (1 << 10);
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 0x00; reply[i++] = 0x00; reply[i++] = 0x00; reply[i++] = 0x80;
+	reply[i++] = 0x51;
+	/* output 1: parts=0x80000000 (50%), slen=1 */
+	ctrl = (4 << 3) | (1 << 10);
+	reply[i++] = ctrl & 0xff; reply[i++] = (ctrl >> 8) & 0xff;
+	reply[i++] = 0x00; reply[i++] = 0x00; reply[i++] = 0x00; reply[i++] = 0x80;
+	reply[i++] = 0x52;
+	n = datum_coinbaser_fallback_parse(&job, reply, i, tip);
+	datum_test(n == 2);
+	/* renorm: each gets value * parts / parts_sum = 50% */
+	datum_test(job.available_coinbase_outputs[0].value_sats == 50000000);
+	datum_test(job.available_coinbase_outputs[1].value_sats == 50000000);
+
+	/* Next-block without renorm: proportional to 0x100000000. */
+	reply[37] = 0; /* clear renorm flag */
+	n = datum_coinbaser_fallback_parse(&job, reply, i, tip);
+	datum_test(n == 2);
+	datum_test(job.available_coinbase_outputs[0].value_sats == 50000000);
+}
+
 void datum_coinbaser_tests(void) {
 	datum_coinbase_data_serialization_tests();
 	datum_coinbase_data_identity_tests();
@@ -341,4 +506,5 @@ void datum_coinbaser_tests(void) {
 	datum_blake2b_coinbase_sigops_tests();
 	datum_script_sigop_cost_tests();
 	datum_coinbaser_parse_sigops_tests();
+	datum_coinbaser_fallback_tests();
 }

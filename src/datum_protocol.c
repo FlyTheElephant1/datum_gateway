@@ -1631,9 +1631,13 @@ static bool datum_prev_answered = false;
 static unsigned char datum_prev_solo_tip[32];
 static bool datum_prev_solo = false;
 
+static bool datum_protocol_coinbaser_prev_stale(const unsigned char *tip);
+
 int datum_protocol_fallback_try_saved(T_DATUM_STRATUM_JOB *s) {
 	if (!datum_fallback_raw_valid) return 0;
 	if (!datum_protocol_tip_is_child_of(s->prevhash_bin, datum_fallback_raw_prevhash)) return 0;
+	if (datum_protocol_dual_fallback_ok())
+		return datum_coinbaser_fallback_parse_dual(s, datum_fallback_raw, datum_fallback_raw_len, s->prevhash_bin, datum_protocol_coinbaser_prev_stale(s->prevhash_bin));
 	return datum_coinbaser_fallback_parse(s, datum_fallback_raw, datum_fallback_raw_len, s->prevhash_bin);
 }
 
@@ -1759,6 +1763,25 @@ void datum_protocol_test_scaled_reuse(bool ok) {
 
 void datum_protocol_test_abw_scaled_reuse(bool ok) {
 	atomic_store(&datum_pool_abw_scaled_reuse_ok, ok);
+}
+
+void datum_protocol_test_set_prev_parent(const unsigned char *tip, const unsigned char *parent) {
+	memcpy(datum_prev_checked_tip, tip, 32);
+	memcpy(datum_prev_parent, parent, 32);
+	datum_prev_parent_valid = true;
+	datum_prev_checked = true;
+}
+
+void datum_protocol_test_set_prev_result(const unsigned char *tip, int paid) {
+	memcpy(datum_prev_checked_tip, tip, 32);
+	datum_prev_checked = true;
+	datum_prev_paid = paid;
+	datum_prev_gen = datum_last_good_gen;
+}
+
+void datum_protocol_test_dual_fallback(bool ok) {
+	atomic_store(&datum_pool_dual_fallback_ok, ok);
+	atomic_store(&datum_pool_fallback_ok, ok);
 }
 
 /* Exact match: same pool, same session, same tip, same value. The saved
@@ -2073,10 +2096,14 @@ bool datum_protocol_coinbaser_check_prev_block(const unsigned char *tip) {
 			}
 		}
 	}
-	/* Dual-fallback: use the pool-sent cutoff percentage instead of hard majority. */
+	/* Dual-fallback (0x20 acked):
+	 * - split has pool script: pool block = paid the pool script AND matched >= cutoff
+	 * - split has no pool script: pool block = matched >= cutoff
+	 * Otherwise keep the existing majority / pool-script test. */
 	if (datum_protocol_dual_fallback_ok() && n > 0 && matched >= 0) {
 		uint8_t cutoff = datum_coinbaser_dual_fallback_cutoff();
-		pool_block = (matched * 100 / n) >= cutoff;
+		bool meets = (matched * 100 / n) >= cutoff;
+		pool_block = split_has_pool ? (paid_pool && meets) : meets;
 	} else {
 		pool_block = split_has_pool ? paid_pool : (matched > n / 2);
 	}
@@ -2426,6 +2453,7 @@ int datum_protocol_coinbaser_fetch(void *sptr) {
 	if (session_generation == atomic_load(&datum_session_generation) &&
 	    (datum_coinbaser_v2_response) &&
 	    (datum_coinbaser_v2_response_value[datum_coinbaser_v2_response_buf_idx] == value)) {
+		if (datum_protocol_dual_fallback_ok()) datum_prev_check_wait(&ts_fast);
 		i = datum_protocol_fallback_ok()
 			? (datum_protocol_dual_fallback_ok()
 				? datum_coinbaser_fallback_parse_dual(s, datum_coinbaser_v2_response, datum_coinbaser_v2_response_len[datum_coinbaser_v2_response_buf_idx], s->prevhash_bin, datum_protocol_coinbaser_prev_stale(s->prevhash_bin))
