@@ -2244,11 +2244,9 @@ int datum_protocol_coinbaser_take_late(unsigned char *prevhash_out) {
 		memset(&scratch, 0, sizeof(scratch));
 		scratch.coinbase_value = datum_last_req_value;
 		memcpy(scratch.prevhash_bin, datum_last_req_prevhash, 32);
-		n = datum_protocol_fallback_ok()
-			? (datum_protocol_dual_fallback_ok()
-				? datum_coinbaser_fallback_parse_dual(&scratch, datum_coinbaser_v2_response, datum_coinbaser_v2_response_len[datum_coinbaser_v2_response_buf_idx], datum_last_req_prevhash, datum_protocol_coinbaser_prev_stale(datum_last_req_prevhash))
-				: datum_coinbaser_fallback_parse(&scratch, datum_coinbaser_v2_response, datum_coinbaser_v2_response_len[datum_coinbaser_v2_response_buf_idx], datum_last_req_prevhash))
-			: datum_coinbaser_v2_parse(&scratch, datum_coinbaser_v2_response, datum_coinbaser_v2_response_len[datum_coinbaser_v2_response_buf_idx]);
+		if (datum_protocol_dual_fallback_ok()) n = datum_coinbaser_fallback_parse_dual(&scratch, datum_coinbaser_v2_response, datum_coinbaser_v2_response_len[datum_coinbaser_v2_response_buf_idx], datum_last_req_prevhash, datum_protocol_coinbaser_prev_stale(datum_last_req_prevhash));
+		else if (datum_protocol_fallback_ok()) n = datum_coinbaser_fallback_parse(&scratch, datum_coinbaser_v2_response, datum_coinbaser_v2_response_len[datum_coinbaser_v2_response_buf_idx], datum_last_req_prevhash);
+		else n = datum_coinbaser_v2_parse(&scratch, datum_coinbaser_v2_response, datum_coinbaser_v2_response_len[datum_coinbaser_v2_response_buf_idx]);
 		datum_coinbaser_v2_response = NULL;
 		datum_last_req_unanswered = false;
 		datum_protocol_coinbaser_note_answer(datum_last_req_prevhash);
